@@ -1,0 +1,118 @@
+name: Build ik_llama CUDA sm_61 image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: ik_llama.cpp upstream branch, tag, or SHA
+        required: false
+        default: main
+      cuda_version:
+        description: CUDA toolkit/runtime version for the upstream Containerfile
+        required: false
+        default: 12.6.2
+      cuda_arch:
+        description: CMake CUDA architecture value; GTX 1070 Ti is sm_61
+        required: false
+        default: 61-real
+      target:
+        description: Bake target to build
+        required: false
+        default: server
+        type: choice
+        options:
+          - server
+          - full
+          - swap
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ik-llama-cuda-sm61-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/ikawrakow/ik_llama.cpp
+  REPO_OWNER: team-volt
+  VARIANT: cu12-sm61
+  DEFAULT_CUDA_VERSION: 12.6.2
+  DEFAULT_CUDA_ARCH: 61-real
+  DEFAULT_TARGET: server
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout builder metadata
+        uses: actions/checkout@v4
+
+      - name: Resolve build inputs
+        id: inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "upstream_ref=${{ inputs.upstream_ref || 'main' }}" >> "$GITHUB_OUTPUT"
+          echo "cuda_version=${{ inputs.cuda_version || env.DEFAULT_CUDA_VERSION }}" >> "$GITHUB_OUTPUT"
+          echo "cuda_arch=${{ inputs.cuda_arch || env.DEFAULT_CUDA_ARCH }}" >> "$GITHUB_OUTPUT"
+          echo "target=${{ inputs.target || env.DEFAULT_TARGET }}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout ik_llama.cpp upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$UPSTREAM_REPO" upstream
+          cd upstream
+          git checkout "${{ steps.inputs.outputs.upstream_ref }}"
+          sha=$(git rev-parse --short=12 HEAD)
+          echo "UPSTREAM_SHA=$sha" >> "$GITHUB_ENV"
+          echo "Using ik_llama.cpp $sha"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push CUDA 12 sm_61 image
+        working-directory: upstream
+        shell: bash
+        env:
+          CUDA_VERSION: ${{ steps.inputs.outputs.cuda_version }}
+          CUDA_DOCKER_ARCH: ${{ steps.inputs.outputs.cuda_arch }}
+          TARGET: ${{ steps.inputs.outputs.target }}
+        run: |
+          set -euo pipefail
+          echo "Building target=$TARGET CUDA_VERSION=$CUDA_VERSION CUDA_DOCKER_ARCH=$CUDA_DOCKER_ARCH"
+          REPO_OWNER="$REPO_OWNER" \
+          VARIANT="$VARIANT" \
+          BUILD_NUMBER="$UPSTREAM_SHA" \
+          CUDA_VERSION="$CUDA_VERSION" \
+          CUDA_DOCKER_ARCH="$CUDA_DOCKER_ARCH" \
+          GGML_NATIVE=OFF \
+          USE_CCACHE=true \
+          docker buildx bake --push "$TARGET"
+
+      - name: Summarize image tags
+        shell: bash
+        run: |
+          target='${{ steps.inputs.outputs.target }}'
+          {
+            echo "## Built image"
+            echo
+            echo "- \`ghcr.io/team-volt/ik-llama-cpp:cu12-sm61-${target}\`"
+            echo "- \`ghcr.io/team-volt/ik-llama-cpp:cu12-sm61-${target}-${UPSTREAM_SHA}\`"
+            echo
+            echo "CUDA arch: \`${{ steps.inputs.outputs.cuda_arch }}\`"
+            echo "CUDA version: \`${{ steps.inputs.outputs.cuda_version }}\`"
+            echo "Upstream: \`${UPSTREAM_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
